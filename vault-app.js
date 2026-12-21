@@ -1,5 +1,6 @@
 
 'use strict';
+ComicSpread.installStyles();
 const icons={
  undo:'<path d="M9 14 4 9l5-5M4 9h10a6 6 0 1 1 0 12h-3"/>',
  redo:'<path d="m15 14 5-5-5-5m5 5H10a6 6 0 1 0 0 12h3"/>',
@@ -479,7 +480,7 @@ async function readOldBrowserVault(){
  })
 }
 function clearCloudMemory(){
- if(imageViewer.open)imageViewer.close();clearImageViewer();resetEditHistory();
+ if(imageViewer.open)imageViewer.close();ComicSpread.close();clearImageViewer();resetEditHistory();
  clearTimeout(cloudRetryTimer);clearTimeout(viewTimer);mobileNotesOpen=false;cloudLoaded=false;cloudDirty=false;cloudConflict=false;
  for(const timer of noteTimers.values())clearTimeout(timer);noteTimers.clear();noteDrafts.clear();
  if(readerCleanup)readerCleanup();readerCleanup=null;releaseUrls();characters=[];comics=[];activePath=[];characterGroup=null;activeComicId=null;workspaceMode='vault';comicPageId=null;comicEditMode=false;comicPanel='original';readerPositions={};
@@ -1181,8 +1182,8 @@ function pageDownloadFile(page){
  return blob?fileEntry(page.title||'Page',blob):textFile(page.title||'Page',page.text)
 }
 async function chapterDownloadFile(project){
- const panels=panelOrderFor(project);
- return panels.some(key=>project.panels[key].length)?fileEntry(project.title,await buildComicPdf(project,panels)):textFile(project.title,'')
+ const pages=panelOrderFor(project).flatMap(key=>project.panels[key]);
+ return comicPNGFile(pages,project.title)
 }
 async function buildDownloadZip(files){
  if(!files.length||files.length>65535)throw Error('Invalid ZIP file count');
@@ -1382,7 +1383,7 @@ function makeComicCard({record,preview,title,text='',category='',scope,onOpen,on
  card.append(frame,transferRow(pill,()=>scope.kind==='chapter'?chapterDownloadFile(record):pageDownloadFile(record),scope.kind==='chapter'),actions);return card
 }
 function renderComicLibrary(){
- app.setAttribute('aria-label','Comic library');app.append(toolbar(null,makeButton('upload','Import PDF or images','circle',()=>pickComic({kind:'library'})),makeButton('plus','New chapter','circle',requestNewSection),downloadAllButton(async()=>{const files=[];for(const project of comics)files.push(await chapterDownloadFile(project));return files},'Comic library',comics.length)));
+ app.setAttribute('aria-label','Comic library');app.append(toolbar(null,makeButton('upload','Import PDF or images','circle',()=>pickComic({kind:'library'})),makeButton('plus','New chapter','circle',requestNewSection),comicPNGButton(comics.flatMap(project=>panelOrderFor(project).flatMap(key=>project.panels[key])),'Comic library')));
  const heading=create('div','library-heading');heading.textContent='Comic library';app.append(heading);
  if(!comics.length){const empty=create('div','comic-empty');empty.append(makeButton('upload','Import PDFs','circle large',()=>pickComic({kind:'library'})));app.append(empty);return}
  const grid=create('div','gallery');grid._orderScope={comic:'chapters'};
@@ -1436,14 +1437,93 @@ function moveContentsSelect(p){
  select.value='';select.addEventListener('change',()=>{const to=select.value;select.value='';if(to)movePanelContents(p,comicPanel,to)});return select
 }
 function exportSelect(p){
- const select=create('select','export-select editor-only');select.setAttribute('aria-label','Download PDF');
- for(const [v,label] of [['','↓ PDF'],['panel','Current panel'],['all','All panels']]){const opt=create('option');opt.value=v;opt.textContent=label;select.append(opt)}
- select.value='';select.addEventListener('change',()=>{const choice=select.value;select.value='';if(choice)exportComic(p.id,choice==='all'?panelOrderFor(p):[comicPanel])});return select
+ const select=create('select','export-select');select.setAttribute('aria-label','Download all pages as one PNG');
+ for(const [v,label] of [['','PNG'],['panel','Current section'],['all','All sections']]){const opt=create('option');opt.value=v;opt.textContent=label;select.append(opt)}
+ select.value='';select.addEventListener('change',()=>{const choice=select.value;select.value='';if(choice){const pages=choice==='all'?panelOrderFor(p).flatMap(key=>p.panels[key]):p.panels[comicPanel];if(!pages.length)return;runDownload(select,()=>comicPNGFile(pages,p.title+(choice==='all'?' - All sections':' - '+PANEL_NAMES[comicPanel])),true)}});return select
 }
 function comicPanelControls(p){
  const controls=create('div','comic-controls');
  controls.append(makeButton('upload','Add PDF or images','circle small',()=>pickComic({kind:'panel',projectId:p.id,panel:comicPanel})),makeButton('plus','Add text page','circle small',()=>showComicEditor({kind:'page',projectId:p.id,panel:comicPanel})),makeButton(comicEditMode?'check':'edit',comicEditMode?'Read pages':'Edit page order','circle small',()=>{comicEditMode=!comicEditMode;comicPageId=null;render()}),exportSelect(p));if(comicEditMode&&!comicPageId&&sectionTaken(p,comicPanel)){if(comicPanel!=='original'&&p.panels[comicPanel].length)controls.append(moveContentsSelect(p));controls.append(makeButton('trash','Delete current section','circle small danger',()=>askComicDelete({kind:'section',projectId:p.id,panel:comicPanel})))}return controls
 }
+// The comic viewer uses the current section order; source PDFs and images
+// are rasterized on demand. Text pages are split so no manuscript is clipped.
+function facingComicPages(pages){
+ const slots=[];
+ for(const page of pages){
+  const art=page.image||page.preview||page.pdf;
+  if(art)slots.push({page,kind:'art'});
+  if(page.text||!art){
+   const c=ComicSpread.newCanvas(1000,Math.round(1000/ComicSpread.PAGE_RATIO)),ctx=c.getContext('2d'),margin=72;
+   ctx.font='bold 38px system-ui,sans-serif';
+   const title=wrapCanvasText(ctx,page.title||'',c.width-margin*2).filter(Boolean);
+   ctx.font='28px system-ui,sans-serif';
+   const body=wrapCanvasText(ctx,page.text||'',c.width-margin*2),all=[...title.map(text=>({text,title:true})),...(title.length?[{text:'',title:false}]:[]),...body.map(text=>({text,title:false}))];
+   let part=[],used=0,available=c.height-margin*2;
+   for(const line of all){const height=line.title?48:37;if(used+height>available&&part.length){slots.push({page,kind:'text',lines:part});part=[];used=0}part.push(line);used+=height}
+   if(part.length||!art)slots.push({page,kind:'text',lines:part});c.width=c.height=1
+  }
+ }
+ return slots.map((slot,index)=>({...slot,index,label:String(index+1)}))
+}
+async function renderFacingComicPage(slot,width,height,side){
+ const {page}=slot;
+ if(slot.kind==='text'){
+  const canvas=ComicSpread.newCanvas(width,height),ctx=canvas.getContext('2d'),scale=width/1000,margin=72*scale;let y=margin;
+  ctx.fillStyle='#181818';ctx.textBaseline='top';
+  for(const line of slot.lines){ctx.font=(line.title?'bold ':'')+((line.title?38:28)*scale)+'px system-ui,sans-serif';ctx.fillText(line.text,margin,y,width-margin*2);y+=(line.title?48:37)*scale}
+  return canvas
+ }
+ if(page.image||(!page.pdf&&page.preview)){
+  try{return await ComicSpread.imageCanvas(await requireBlob(page.image||page.preview),width,height,side)}
+  catch(error){if(!page.pdf)throw error}
+ }
+ if(!page.pdf)throw Error('Page artwork unavailable');
+ let doc,canvas;
+ try{
+  await ensurePdfRuntime();
+  const engine=await getPdfEngine(),blob=await requireBlob(page.pdf);
+  doc=await engine.getDocument({data:new Uint8Array(await readBytes(blob)),isEvalSupported:false,useSystemFonts:true,useWasm:false}).promise;
+  const source=await doc.getPage(1),base=source.getViewport({scale:1}),scale=Math.min(width/base.width,height/base.height),viewport=source.getViewport({scale});
+  canvas=ComicSpread.newCanvas(width,height);const ctx=canvas.getContext('2d',{alpha:false});
+  const x=side==='left'?width-viewport.width:side==='right'?0:(width-viewport.width)/2;
+  await source.render({canvasContext:ctx,canvas,viewport,transform:[1,0,0,1,x,(height-viewport.height)/2],background:'#ffffff'}).promise;source.cleanup();return canvas
+ }catch(error){
+  if(canvas)canvas.width=canvas.height=1;
+  if(page.preview)return ComicSpread.imageCanvas(await requireBlob(page.preview),width,height,side);
+  throw error
+ }finally{if(doc)await doc.destroy()}
+}
+async function comicPNGFile(pages,title,onProgress){
+ const generation=accessGeneration;
+ const slots=facingComicPages(pages),rows=ComicSpread.pairPages(slots);
+ const result=await ComicSpread.combinedPNG({rows,renderPage:async(slot,w,h,side)=>{
+  if(generation!==accessGeneration||!cloudLoaded)throw Error('Session changed');
+  return renderFacingComicPage(slot,w,h,side)
+ },onProgress});
+ if(generation!==accessGeneration||!cloudLoaded)throw Error('Session changed');
+ return {name:safeDownloadName(title,'Comic')+'.png',blob:result.blob,scaled:result.scaled}
+}
+function comicPNGButton(pages,title,label='Download all pages as one PNG'){
+ const button=makeButton('download',label,'circle download-all',()=>runDownload(button,()=>comicPNGFile(pages,title),true));
+ button.title=label;button.disabled=!pages.length;return button
+}
+function comicViewButton(p,pages,focusId){
+ const button=create('button','comic-view-button');button.type='button';button.innerHTML=icon('book');button.append(document.createTextNode('View'));button.title='View two pages at a time';button.disabled=!pages.length;
+ button.addEventListener('click',()=>{
+  const generation=accessGeneration,slots=facingComicPages(pages),rows=ComicSpread.pairPages(slots);
+  const initial=Math.max(0,rows.findIndex(row=>row.some(slot=>slot?.page.id===focusId)));
+  const title=p.title+' - '+PANEL_NAMES[comicPanel];
+  ComicSpread.open({title,rows,initialRow:initial,renderPage:async(slot,w,h,side)=>{
+   if(generation!==accessGeneration||!cloudLoaded)throw Error('Session changed');
+   return renderFacingComicPage(slot,w,h,side)
+  },onExport:async(progress)=>{
+   const file=await comicPNGFile(pages,title,progress);
+   if(generation!==accessGeneration||!cloudLoaded)throw Error('Session changed');
+   saveDownload(file);return file
+  }})
+ });return button
+}
+
 function renderPageBody(page,large=true){
  const paper=create('div','reader-page');paper.dataset.readerPage=page.id;
  if(page.preview||page.image){
@@ -1466,7 +1546,7 @@ function renderComic(){
  const pages=p.panels[comicPanel],page=pages.find(x=>x.id===comicPageId);
  app.setAttribute('aria-label',p.title+' '+PANEL_NAMES[comicPanel]);
  const back=makeButton('back','Back','circle',()=>{if(comicPageId){comicPageId=null;render()}else goComicLibrary()});
- const bar=toolbar(back,comicPanelControls(p),downloadAllButton(()=>pages.map(pageDownloadFile),p.title+' - '+PANEL_NAMES[comicPanel],pages.length));bar.classList.add('comic-toolbar');
+ const bar=toolbar(back,comicPanelControls(p),comicViewButton(p,pages,page?.id||null),comicPNGButton(pages,p.title+' - '+PANEL_NAMES[comicPanel]));bar.classList.add('comic-toolbar');
  const [nav,actions]=bar.children,title=projectTitle(p);nav.append(title);
  bar.insertBefore(panelPills(p),actions);app.append(bar);
  if(page||!comicEditMode||!pages.length){renderReadingWorkspace(p,pages,page?.id||null);return}
@@ -1903,7 +1983,7 @@ function selectionInView(){
  return null
 }
 function editableTarget(target){return !!target?.closest?.('input,textarea,select,[contenteditable]:not([contenteditable="false"])')||!!target?.isContentEditable}
-function modalOpen(){return imageViewer.open||editor.open||comicEditor.open||categoryDialog.open||confirm.open||accessDialog.open}
+function modalOpen(){return ComicSpread.isOpen()||imageViewer.open||editor.open||comicEditor.open||categoryDialog.open||confirm.open||accessDialog.open}
 function currentCard(target){
  if(target.kind==='character')return getNode(target.path);
  const p=projectById(target.projectId);return target.kind==='chapter'?p:p?.panels[target.panel]?.find(x=>x.id===target.pageId)
@@ -2016,6 +2096,7 @@ window.addEventListener('pointerdown',e=>{
  selectedCard=null;refreshCardSelection()
 },{capture:true});
 window.addEventListener('keydown',e=>{
+ if(ComicSpread.isOpen())return;
  if(imageViewer.open&&(e.key==='ArrowLeft'||e.key==='ArrowRight')&&!e.metaKey&&!e.ctrlKey&&!e.altKey){
   e.preventDefault();stepViewerImage(e.key==='ArrowLeft'?-1:1);return
  }

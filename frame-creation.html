@@ -1120,7 +1120,7 @@
             </svg>
             <span class="btnLabel">Image</span>
           </button>
-          <div class="dropdown" id="exportScopeDd" aria-label="Export scope">
+          <div class="dropdown" id="exportScopeDd" aria-label="Export scope" style="display:none">
             <span style="font-size: 12px; color: rgb(255 255 255 / 0.86);">Export</span>
             <button class="ddTrigger" type="button" id="exportScopeTrigger" aria-haspopup="listbox" aria-expanded="false">
               <span id="exportScopeLabel">Page PNG</span>
@@ -1131,13 +1131,13 @@
               <div class="ddItem" role="option" data-value="spread">Spread PNG</div>
             </div>
           </div>
-          <button id="exportPng" class="iconBtn" title="Export as PNG">
+          <button id="exportPng" class="iconBtn" title="Download all pages as one PNG" aria-label="Download all pages as one PNG">
             <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M12 3v10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
               <path d="M8 9.5 12 13.5 16 9.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
               <path d="M6 18.5h12" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" opacity=".75" />
             </svg>
-            <span class="btnLabel">PNG</span>
+            <span class="btnLabel">All PNG</span>
           </button>
         </div>
 
@@ -1149,6 +1149,11 @@
         </div>
 
         <div class="toolgroup right" data-when="always" role="group" aria-label="Pages">
+          <button id="viewComic" class="iconBtn" title="View comic pages" aria-label="View comic pages" style="width:auto;padding:0 10px;white-space:nowrap">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 5.5C9 3.5 6 3.5 3 4.5v14c3-1 6-1 9 1 3-2 6-2 9-1v-14c-3-1-6-1-9 1Zm0 0v14" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>View</span>
+          </button>
+
           <button id="returnToggle" class="iconBtn" aria-pressed="false" title="Toggle Return key behavior in editors">
             <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path
@@ -1556,6 +1561,7 @@
     <input id="tbBorderColor" class="visuallyHiddenFile" type="color" />
     <input id="tbTextColor" class="visuallyHiddenFile" type="color" />
 
+    <script src="./comic-spread.js?v=1"></script>
     <script>
 		      (() => {
 		        const PAGE_IN = { w: 6.875, h: 10.5 };
@@ -7904,54 +7910,74 @@
           a.click();
         }
 
-        async function exportCurrent() {
-          const scope = state.exportScope;
-          const sp = spreadForActive();
-          const dpi = DEFAULT_DPI;
-          const pageW = Math.round(PAGE_IN.w * dpi);
-          const pageH = Math.round(PAGE_IN.h * dpi);
-
-          await ensureExportDirReady();
-
-          if (scope === "spread" && sp.left != null && sp.right != null) {
-            const spreadW = pageW * 2;
-            const spreadH = pageH;
-            // Render spread into one canvas.
-            const c = document.createElement("canvas");
-            c.width = spreadW;
-            c.height = spreadH;
-            const ctx = c.getContext("2d");
-            ctx.fillStyle = "#fbfbf8";
-            ctx.fillRect(0, 0, spreadW, spreadH);
-
-            // background: if both pages share a spread background, draw once across the spread
-            const left = state.pages[sp.left];
-            const right = state.pages[sp.right];
-            const spreadBgSrc =
-              left?.background?.scope === "spread" && right?.background?.scope === "spread" && left.background.src === right.background.src
-                ? left.background.src
-                : null;
-            if (spreadBgSrc) {
-              const img = loadImage(spreadBgSrc);
-              if (img.complete) drawImageCover(ctx, img, 0, 0, spreadW, spreadH);
-            }
-
-            // Render left then right pages with cropped spread bg if needed
-            const leftCanvas = renderToExportCanvas(sp.left, pageW, pageH, "page", "left");
-            const rightCanvas = renderToExportCanvas(sp.right, pageW, pageH, "page", "right");
-            ctx.drawImage(leftCanvas, 0, 0);
-            ctx.drawImage(rightCanvas, pageW, 0);
-            await downloadCanvasPng(c, `comic-spread-${sp.left + 1}-${sp.right + 1}.png`);
-            return;
-          }
-
-          // page export
-          const pageIndex = sp.activeSide === "left" ? sp.left : sp.right;
-          if (pageIndex == null) return;
-          const pairSide = sp.activeSide;
-          const c = renderToExportCanvas(pageIndex, pageW, pageH, "page", pairSide);
-          await downloadCanvasPng(c, `comic-page-${pageIndex + 1}.png`);
+        // Read-only page viewer and single-file export share the editor's
+        // original cover + facing-page ordering and artwork renderer.
+        let frameExportBusy = false;
+        function frameSpreadRows() {
+          ensureMinPages();
+          return ComicSpread.pairPages(state.pages.map((_, index) => ({ index, label: index === 0 ? "Cover" : String(index) })), true);
         }
+        async function renderFrameSpreadPage(slot, width, height) {
+          const page = state.pages[slot.index];
+          if (!page) throw Error("Page unavailable");
+          const sources = new Set();
+          if (page.paperMode === "image" && page.background?.src) sources.add(page.background.src);
+          for (const element of page.elements || []) if (element.image?.src) sources.add(element.image.src);
+          await Promise.all([...sources].map(async src => {
+            const image = loadImage(src);
+            if (!image.complete) {
+              if (image.decode) await image.decode();
+              else await new Promise((resolve, reject) => {
+                image.addEventListener("load", resolve, { once: true });
+                image.addEventListener("error", reject, { once: true });
+              });
+            }
+            if (!image.naturalWidth) throw Error("Page image failed to load");
+          }));
+          return renderToExportCanvas(slot.index, width, height, "page", pageSideForIndex(slot.index));
+        }
+        async function downloadAllFramePng(onProgress) {
+          if (frameExportBusy) throw Error("Export is already in progress");
+          frameExportBusy = true; el.exportPng.disabled = true;
+          try {
+            // Retain the user's existing export-folder behavior when supported.
+            const rows = frameSpreadRows();
+            const dir = await ensureExportDirReady();
+            toast("Preparing all pages…", 1800);
+            const result = await ComicSpread.combinedPNG({
+              rows, renderPage: renderFrameSpreadPage,
+              pageWidth: Math.round(PAGE_IN.w * DEFAULT_DPI),
+              pageRatio: PAGE_IN.w / PAGE_IN.h,
+              onProgress: (done, count) => {
+                onProgress?.(done, count);
+                if (!ComicSpread.isOpen()) toast("Preparing page " + done + " of " + count + "…", 1400);
+              }
+            });
+            const filename = "comic-all-pages.png";
+            const wrote = dir ? await writeBlobToDir(dir, result.blob, filename) : false;
+            if (!wrote) {
+              if (dir) state.exportDirNeedsReauth = true;
+              ComicSpread.download(result.blob, filename);
+            }
+            toast(result.scaled ? "All pages exported in one PNG (adjusted resolution)" : "All pages exported in one PNG", 2200);
+            return result;
+          } finally { frameExportBusy = false; el.exportPng.disabled = false; }
+        }
+        function openFrameSpreadViewer() {
+          if (state.drag || state.interaction) return;
+          const rows = frameSpreadRows();
+          const activeIndex = activePageIndexForEdits() ?? 0;
+          const initialRow = Math.max(0, rows.findIndex(row => row.some(slot => slot?.index === activeIndex)));
+          ComicSpread.open({
+            title: "Comic preview", rows, initialRow,
+            pageRatio: PAGE_IN.w / PAGE_IN.h,
+            renderPage: renderFrameSpreadPage,
+            onExport: downloadAllFramePng
+          });
+        }
+
+
+        async function exportCurrent() { return downloadAllFramePng(); }
 
         function exportPairs() {
           // Returns an array of { left, right } spread pairs (0-based indices) that exist.
@@ -8198,69 +8224,7 @@
           toast("Imported image", 1200);
         }
 
-        async function exportSelectedFromDialog() {
-          const scope = state.exportScope;
-          const dpi = DEFAULT_DPI;
-          const pageW = Math.round(PAGE_IN.w * dpi);
-          const pageH = Math.round(PAGE_IN.h * dpi);
-
-          // Ensure we can write to the PROLOGUE export folder (requires user activation; do this before other awaits).
-          await ensureExportDirReady();
-
-          const checks = [...el.exportList.querySelectorAll("input[type=checkbox]:checked")];
-          if (checks.length === 0) return toast("Select at least one item", 1200);
-
-          if (scope === "spread") {
-            for (const cb of checks) {
-              const left = Number(cb.dataset.left);
-              const right = left + 1;
-              if (!Number.isFinite(left) || right >= state.pages.length) continue;
-
-              const spreadW = pageW * 2;
-              const spreadH = pageH;
-              const c = document.createElement("canvas");
-              c.width = spreadW;
-              c.height = spreadH;
-              const ctx = c.getContext("2d");
-              ctx.fillStyle = "#fbfbf8";
-              ctx.fillRect(0, 0, spreadW, spreadH);
-
-              const leftPage = state.pages[left];
-              const rightPage = state.pages[right];
-              const spreadBgSrc =
-                leftPage?.background?.scope === "spread" &&
-                rightPage?.background?.scope === "spread" &&
-                leftPage.background.src === rightPage.background.src
-                  ? leftPage.background.src
-                  : null;
-              if (spreadBgSrc) {
-                const img = loadImage(spreadBgSrc);
-                if (img.complete) drawImageCover(ctx, img, 0, 0, spreadW, spreadH);
-              }
-
-              const leftCanvas = renderToExportCanvas(left, pageW, pageH, "page", "left");
-              const rightCanvas = renderToExportCanvas(right, pageW, pageH, "page", "right");
-              ctx.drawImage(leftCanvas, 0, 0);
-              ctx.drawImage(rightCanvas, pageW, 0);
-
-              await downloadCanvasPng(c, `comic-spread-${left + 1}-${right + 1}.png`);
-              await new Promise((r) => setTimeout(r, 40));
-            }
-            toast("Exported", 1200);
-            return;
-          }
-
-          // page export
-          for (const cb of checks) {
-            const pageIndex = Number(cb.dataset.page);
-            if (!Number.isFinite(pageIndex) || pageIndex < 0 || pageIndex >= state.pages.length) continue;
-            const side = pageIndex % 2 === 0 ? "left" : "right";
-            const c = renderToExportCanvas(pageIndex, pageW, pageH, "page", side);
-            await downloadCanvasPng(c, `comic-page-${pageIndex + 1}.png`);
-            await new Promise((r) => setTimeout(r, 40));
-          }
-          toast("Exported", 1200);
-        }
+        async function exportSelectedFromDialog() { return downloadAllFramePng(); }
 
         // ---------- UI wiring ----------
         function syncCanvasBuffer(canvas) {
@@ -8295,6 +8259,7 @@
 
         // Keyboard shortcuts
 	        function onKeyDown(ev) {
+                  if (ComicSpread.isOpen()) return;
           // Esc closes palettes/modals
 	          if (ev.key === "Escape") {
 	            if (el.clipboardPalette.classList.contains("show")) {
@@ -8876,7 +8841,11 @@
             .catch(() => toast("Failed to import image", 1500));
         });
 
-        el.exportPng.addEventListener("click", () => openExportDialog());
+        document.getElementById("viewComic").addEventListener("click", openFrameSpreadViewer);
+        el.exportPng.addEventListener("click", () => {
+          if (state.drag || state.interaction) return;
+          downloadAllFramePng().catch(error => { console.warn(error); toast("Could not export all pages. Please try again.", 2000); });
+        });
 
         el.exportCancel.addEventListener("click", () => closeExportDialog());
         el.exportOverlay.addEventListener("click", (ev) => {
