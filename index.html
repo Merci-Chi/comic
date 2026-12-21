@@ -511,6 +511,66 @@ body.vault-nesting-drag .character-toolbar:has([data-vault-back-drop]){position:
 @keyframes empty-card-shake{0%,100%{transform:translateX(0)}20%,60%{transform:translateX(-5px)}40%,80%{transform:translateX(5px)}}
 @media(prefers-reduced-motion:reduce){.card-frame.empty-card-shake{animation:empty-card-outline .3s ease-in-out}@keyframes empty-card-outline{0%,100%{outline-color:transparent}50%{outline:2px solid #aaa;outline-offset:2px}}}
 
+/* Responsive comic header: reserve independent space for navigation,
+   section tabs and tools, rather than letting the center strip overflow
+   into the side columns. Read and edit modes use the same layout. */
+#app .comic-toolbar{
+ display:grid;grid-template-areas:"nav actions" "sections sections";
+ grid-template-columns:minmax(230px,1fr) minmax(0,auto);
+ align-items:center;gap:10px 14px;min-width:0;margin-bottom:12px
+}
+#app .comic-toolbar .toolbar-left{
+ grid-area:nav;display:flex;flex-wrap:wrap;align-items:center;min-width:0;max-width:100%;gap:7px
+}
+#app .comic-toolbar .toolbar-left>.circle{flex-shrink:0}
+#app .comic-toolbar .comic-title{
+ flex:1 1 80px;min-width:0;max-width:100%;display:block;white-space:nowrap;
+ overflow:hidden;text-overflow:ellipsis;text-align:left;margin:0
+}
+#app .comic-toolbar .panel-switcher{
+ grid-area:sections;display:flex;justify-content:center;justify-self:stretch;
+ min-width:0;width:100%;max-width:100%;margin:0
+}
+#app .comic-toolbar .panel-pills{
+ width:max-content;max-width:100%;min-width:0;flex-wrap:wrap;justify-content:center;
+ border-radius:22px;padding:5px;gap:3px
+}
+#app .comic-toolbar .panel-pill{flex:0 0 auto;max-width:100%;white-space:nowrap}
+#app .comic-toolbar .toolbar-actions{
+ grid-area:actions;display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;
+ min-width:0;width:100%;max-width:100%;gap:6px
+}
+#app .comic-toolbar .toolbar-actions>.circle,
+#app .comic-toolbar .toolbar-actions>.comic-view-button{flex:0 0 auto;max-width:100%}
+#app .comic-toolbar .comic-controls{
+ min-width:0;max-width:100%;flex:0 1 auto;flex-wrap:wrap;justify-content:flex-end;gap:5px
+}
+#app .comic-toolbar .comic-controls>.circle{flex:0 0 auto}
+#app .comic-toolbar .comic-controls>select{min-width:0;flex:0 1 auto;max-width:120px}
+#app .comic-toolbar .comic-controls>.move-pages-select{max-width:150px}
+@media(min-width:1600px){
+ #app .comic-toolbar{
+  grid-template-areas:"nav sections actions";
+  grid-template-columns:minmax(230px,1fr) minmax(0,max-content) minmax(0,max-content);
+  gap:10px 14px
+ }
+}
+@media(max-width:900px){
+ #app .comic-toolbar{
+  grid-template-areas:"nav" "actions" "sections";
+  grid-template-columns:minmax(0,1fr);gap:8px
+ }
+ #app .comic-toolbar .toolbar-actions{justify-content:flex-start}
+ #app .comic-toolbar .comic-controls{justify-content:flex-start;gap:6px;flex:0 1 auto}
+ #app .comic-toolbar .comic-controls>select{max-width:130px}
+ #app .comic-toolbar .comic-controls>.move-pages-select{max-width:150px}
+ #app .comic-toolbar .panel-pills{width:100%;gap:3px}
+}
+@media(max-width:480px){
+ #app .comic-toolbar .comic-title{flex:1 1 72px}
+ #app .comic-toolbar .panel-pills{border-radius:18px}
+ #app .comic-toolbar .panel-pill{padding:8px 10px;font-size:13px}
+}
 </style>
 </head>
 <body class="vault-locked vault-viewer">
