@@ -1185,7 +1185,7 @@ function pageDownloadFile(page){
 }
 async function chapterDownloadFile(project){
  const pages=panelOrderFor(project).flatMap(key=>project.panels[key]);
- return comicPNGFile(pages,project.title)
+ return comicPDFFile(pages,project.title)
 }
 async function buildDownloadZip(files){
  if(!files.length||files.length>65535)throw Error('Invalid ZIP file count');
@@ -1385,7 +1385,7 @@ function makeComicCard({record,preview,title,text='',category='',scope,onOpen,on
  card.append(frame,transferRow(pill,()=>scope.kind==='chapter'?chapterDownloadFile(record):pageDownloadFile(record),scope.kind==='chapter'),actions);return card
 }
 function renderComicLibrary(){
- app.setAttribute('aria-label','Comic library');app.append(toolbar(null,makeButton('upload','Import PDF or images','circle',()=>pickComic({kind:'library'})),makeButton('plus','New chapter','circle',requestNewSection),comicPNGButton(comics.flatMap(project=>panelOrderFor(project).flatMap(key=>project.panels[key])),'Comic library')));
+ app.setAttribute('aria-label','Comic library');app.append(toolbar(null,makeButton('upload','Import PDF or images','circle',()=>pickComic({kind:'library'})),makeButton('plus','New chapter','circle',requestNewSection),comicPDFButton(comics.flatMap(project=>panelOrderFor(project).flatMap(key=>project.panels[key])),'Comic library')));
  const heading=create('div','library-heading');heading.textContent='Comic library';app.append(heading);
  if(!comics.length){const empty=create('div','comic-empty');empty.append(makeButton('upload','Import PDFs','circle large',()=>pickComic({kind:'library'})));app.append(empty);return}
  const grid=create('div','gallery');grid._orderScope={comic:'chapters'};
@@ -1439,9 +1439,9 @@ function moveContentsSelect(p){
  select.value='';select.addEventListener('change',()=>{const to=select.value;select.value='';if(to)movePanelContents(p,comicPanel,to)});return select
 }
 function exportSelect(p){
- const select=create('select','export-select');select.setAttribute('aria-label','Download all pages as one PNG');
- for(const [v,label] of [['','PNG'],['panel','Current section'],['all','All sections']]){const opt=create('option');opt.value=v;opt.textContent=label;select.append(opt)}
- select.value='';select.addEventListener('change',()=>{const choice=select.value;select.value='';if(choice){const pages=choice==='all'?panelOrderFor(p).flatMap(key=>p.panels[key]):p.panels[comicPanel];if(!pages.length)return;runDownload(select,()=>comicPNGFile(pages,p.title+(choice==='all'?' - All sections':' - '+PANEL_NAMES[comicPanel])),true)}});return select
+ const select=create('select','export-select');select.setAttribute('aria-label','Download all pages as PDF');
+ for(const [v,label] of [['','PDF'],['panel','Current section'],['all','All sections']]){const opt=create('option');opt.value=v;opt.textContent=label;select.append(opt)}
+ select.value='';select.addEventListener('change',()=>{const choice=select.value;select.value='';if(choice){const pages=choice==='all'?panelOrderFor(p).flatMap(key=>p.panels[key]):p.panels[comicPanel];if(!pages.length)return;runDownload(select,()=>comicPDFFile(pages,p.title+(choice==='all'?' - All sections':' - '+PANEL_NAMES[comicPanel])),true)}});return select
 }
 function comicPanelControls(p){
  const controls=create('div','comic-controls');
@@ -1495,18 +1495,34 @@ async function renderFacingComicPage(slot,width,height,side){
   throw error
  }finally{if(doc)await doc.destroy()}
 }
-async function comicPNGFile(pages,title,onProgress){
+// Export individual source pages rather than building a canvas that becomes
+// taller and lower-resolution as the chapter grows.
+async function comicPDFFile(pages,title,onProgress){
  const generation=accessGeneration;
- const slots=facingComicPages(pages),rows=ComicSpread.pairPages(slots);
- const result=await ComicSpread.combinedPNG({rows,renderPage:async(slot,w,h,side)=>{
-  if(generation!==accessGeneration||!cloudLoaded)throw Error('Session changed');
-  return renderFacingComicPage(slot,w,h,side)
- },onProgress});
- if(generation!==accessGeneration||!cloudLoaded)throw Error('Session changed');
- return {name:safeDownloadName(title,'Comic')+'.png',blob:result.blob,scaled:result.scaled}
+ const assertSession=()=>{if(generation!==accessGeneration||!cloudLoaded)throw Error('Session changed')};
+ const orderedPages=Array.from(pages);
+ if(!orderedPages.length)throw Error('No pages to export');
+ assertSession();
+ await ensurePdfRuntime();
+ assertSession();
+ const doc=await PDFLib.PDFDocument.create();
+ doc.setTitle(String(title||'Comic'));
+ for(let i=0;i<orderedPages.length;i++){
+  assertSession();
+  await appendExportPage(doc,orderedPages[i]);
+  assertSession();
+  onProgress?.(i+1,orderedPages.length);
+  // Keep the viewer responsive while preparing a large chapter.
+  await new Promise(resolve=>setTimeout(resolve,0));
+ }
+ if(!doc.getPageCount())throw Error('No pages to export');
+ const bytes=await doc.save();
+ assertSession();
+ const name=safeDownloadName(title,'Comic').replace(/\.pdf$/i,'')||'Comic';
+ return {name:name+'.pdf',blob:new Blob([bytes],{type:'application/pdf'})}
 }
-function comicPNGButton(pages,title,label='Download all pages as one PNG'){
- const button=makeButton('download',label,'circle download-all',()=>runDownload(button,()=>comicPNGFile(pages,title),true));
+function comicPDFButton(pages,title,label='Download all pages as PDF'){
+ const button=makeButton('download',label,'circle download-all',()=>runDownload(button,()=>comicPDFFile(pages,title),true));
  button.title=label;button.disabled=!pages.length;return button
 }
 function comicViewButton(p,pages,focusId){
@@ -1519,7 +1535,7 @@ function comicViewButton(p,pages,focusId){
    if(generation!==accessGeneration||!cloudLoaded)throw Error('Session changed');
    return renderFacingComicPage(slot,w,h,side)
   },onExport:async(progress)=>{
-   const file=await comicPNGFile(pages,title,progress);
+   const file=await comicPDFFile(pages,title,progress);
    if(generation!==accessGeneration||!cloudLoaded)throw Error('Session changed');
    saveDownload(file);return file
   }})
@@ -1548,7 +1564,7 @@ function renderComic(){
  const pages=p.panels[comicPanel],page=pages.find(x=>x.id===comicPageId);
  app.setAttribute('aria-label',p.title+' '+PANEL_NAMES[comicPanel]);
  const back=makeButton('back','Back','circle',()=>{if(comicPageId){comicPageId=null;render()}else goComicLibrary()});
- const bar=toolbar(back,comicPanelControls(p),comicViewButton(p,pages,page?.id||null),comicPNGButton(pages,p.title+' - '+PANEL_NAMES[comicPanel]));bar.classList.add('comic-toolbar');
+ const bar=toolbar(back,comicPanelControls(p),comicViewButton(p,pages,page?.id||null),comicPDFButton(pages,p.title+' - '+PANEL_NAMES[comicPanel]));bar.classList.add('comic-toolbar');
  const [nav,actions]=bar.children,title=projectTitle(p);nav.append(title);
  bar.insertBefore(panelPills(p),actions);app.append(bar);
  if(page||!comicEditMode||!pages.length){renderReadingWorkspace(p,pages,page?.id||null);return}
@@ -1894,11 +1910,8 @@ async function appendExportPage(doc,page){
  if(page.text||(!page.pdf&&!page.image&&!page.preview))await addManuscriptPdf(doc,page.title,page.text)
 }
 async function buildComicPdf(p,panels){
- await ensurePdfRuntime();
- const doc=await PDFLib.PDFDocument.create();
- for(const key of panels)for(const page of p.panels[key])await appendExportPage(doc,page);
- if(!doc.getPageCount())throw Error('No pages to export');
- return new Blob([await doc.save()],{type:'application/pdf'})
+ const pages=panels.flatMap(key=>p.panels[key]);
+ return (await comicPDFFile(pages,p.title)).blob
 }
 async function exportComic(id,panels){
  const p=projectById(id);if(!p)return;
