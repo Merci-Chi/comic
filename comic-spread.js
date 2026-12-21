@@ -1,4 +1,4 @@
-/* Shared read-only facing-page viewer and combined PNG export. */
+/* Shared read-only facing-page viewer and legacy image export utilities. */
 (() => {
   'use strict';
   const PAGE_RATIO = 6.875 / 10.5;
@@ -127,12 +127,12 @@
     function button(label, action) { const b = el('button', 'comic-spread-toolbar-button', label); b.type = 'button'; b.addEventListener('click', action); return b; }
     const prev = button('Previous', () => go(-1)), next = button('Next', () => go(1));
     const exit = button('Close', () => dialog.close());
-    const save = button('Download all PNG', async () => {
+    const save = button('Download all PDF', async () => {
       if (exporting || !onExport) return;
       exporting = true; save.disabled = true; message.textContent = 'Preparing all pages…';
       try {
-        const result = await onExport((done, total) => { if (!disposed) message.textContent = 'Preparing page ' + done + ' of ' + total + '…'; });
-        if (!disposed) message.textContent = result?.scaled ? 'PNG saved at an adjusted resolution to fit all pages.' : 'PNG ready.';
+        await onExport((done, total) => { if (!disposed) message.textContent = 'Preparing page ' + done + ' of ' + total + '…'; });
+        if (!disposed) message.textContent = 'PDF ready.';
       } catch (err) { console.warn(err); if (!disposed) message.textContent = 'Could not download every page. Please try again.'; }
       finally { exporting = false; if (!disposed) save.disabled = false; }
     });
