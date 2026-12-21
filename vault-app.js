@@ -539,7 +539,9 @@ async function restoreStoredAccess(){
  finally{if(generation===accessGeneration){accessBusy=false;setAccessLoading(false)}}
 }
 async function reloadCloud(){
- if(!cloudToken)return;await pending;clearCloudMemory();applyAccess();setAccessLoading(true);
+ if(!cloudToken)return;await pending;
+ if(canEdit()&&cloudDirty){if(!cloudConflict)await queue(()=>saveCloudState(characters,comics));if(cloudDirty&&!window.confirm('Your changes are not saved to the cloud. Reload anyway?'))return}
+ clearCloudMemory();applyAccess();setAccessLoading(true);
  try{await loadCloud({allowMigration:false})}catch(error){openAccessDialog(passwordMessage(error))}finally{setAccessLoading(false)}
 }
 async function lockVault(){
@@ -563,7 +565,7 @@ window.addEventListener('storage',event=>{
  if(event.newValue)void restoreStoredAccess();
 });
 window.addEventListener('online',()=>{for(const token of revocations)void revokeSession(token);if(canEdit()&&cloudDirty&&!cloudConflict)scheduleCloudRetry();else if(!cloudLoaded)void restoreStoredAccess()});
-window.addEventListener('beforeunload',event=>{if(cloudDirty||noteDrafts.size||(canEdit()&&busyCount>0)){event.preventDefault();event.returnValue=''}});
+window.addEventListener('beforeunload',event=>{if(cloudDirty||noteDrafts.size||(canEdit()&&(busyCount>0||draftLoading>0))){event.preventDefault();event.returnValue=''}});
 function feedback(ok){const el=q('feedback');clearTimeout(feedbackTimer);el.innerHTML=icon(ok?'check':'alert');el.className='show'+(ok?'':' error');el.setAttribute('aria-label',ok?'Completed':'Unable to complete');feedbackTimer=setTimeout(()=>{el.className='';el.removeAttribute('aria-label')},1050)}
 function pillFeedback(pill,ok){if(!pill?.isConnected)return;clearTimeout(pill._timer);pill.classList.remove('copied','failed');pill.classList.add(ok?'copied':'failed');pill.innerHTML=icon(ok?'check':'alert');pill._timer=setTimeout(()=>{pill.classList.remove('copied','failed');pill.innerHTML=icon('copy')},900)}
 function queue(task){const generation=accessGeneration;const result=pending.then(()=>ready).then(()=>{if(generation!==accessGeneration||!canEdit())throw Error('Editor password required.');return task()});pending=result.catch(()=>{});return result}
@@ -1849,7 +1851,7 @@ async function importComicFiles(files,target,sections=[],classify=[],chapterIds=
   await commitComicCollection(orderedChapters([...proposed.values()]));
   if(target.kind==='library'||target.kind==='chapter'){workspaceMode='comics';activeComicId=null;comicPageId=null;setSidebar(false)}
   else if(workspaceMode==='comic'){activeComicId=additions[0].chapterId;comicPanel=additions[0].section;comicPageId=null}
-  render();feedback(!errors&&!previewFailures)
+  render();feedback(!errors&&!previewFailures&&!cloudDirty)
  }).catch(error=>{console.warn(error);feedback(false)}).finally(clearBusy)
 }
 function wrapCanvasText(ctx,text,width){

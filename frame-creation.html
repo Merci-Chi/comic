@@ -126,6 +126,18 @@
         border-radius: 12px;
       }
 
+      .saveStatus { color:#d0e4d4; background:#183323; border:1px solid #365f43; border-radius:8px; min-height:34px; padding:6px 9px; white-space:nowrap; font-size:12px; }
+      .saveStatus[data-state="saving"], .saveStatus[data-state="idle"] { background:#34302a; color:#eee2c7; border-color:#585047; }
+      .saveStatus[data-state="warning"] { background:#514023; color:#ffe7a4; border-color:#735e38; }
+      .saveStatus[data-state="error"] { background:#512829; color:#ffd1d1; border-color:#a85b60; }
+      .projectBackupMenu { position:relative; font-size:12px; white-space:nowrap; }
+      .projectBackupMenu summary { list-style:none; cursor:pointer; padding:7px 9px; border:1px solid #ffffff20; border-radius:8px; min-height:34px; display:flex; align-items:center; box-sizing:border-box; }
+      .projectBackupMenu summary::-webkit-details-marker { display:none; }
+      .projectBackupOptions { position:absolute; right:0; top:calc(100% + 6px); z-index:40; display:grid; gap:4px; padding:7px; border:1px solid #ffffff26; border-radius:10px; background:#292622; box-shadow:0 10px 26px #0009; }
+      .projectBackupOptions button { text-align:left; white-space:nowrap; padding:7px 9px; font-size:13px; }
+      .projectBackupMenu:not([open]) .projectBackupOptions { display:none; }
+      @media (max-width:760px) { .saveStatus,.projectBackupMenu summary { min-height:40px; font-size:12px; } }
+
       .toolgroup.right {
         margin-left: auto;
       }
@@ -1149,6 +1161,19 @@
         </div>
 
         <div class="toolgroup right" data-when="always" role="group" aria-label="Pages">
+          <button type="button" id="projectSaveStatus" class="saveStatus" data-state="saving" aria-live="polite" title="Restoring project">Loading…</button>
+          <details class="projectBackupMenu">
+            <summary title="Project backup and recovery">Backup</summary>
+            <div class="projectBackupOptions">
+              <button type="button" id="downloadProjectBackup">Download editable backup</button>
+              <button type="button" id="restoreProjectBackup">Restore backup file</button>
+              <button type="button" id="recoverPreviousProject">Recover previous autosave</button>
+              <button type="button" id="recoverLegacyProject">Recover old browser save</button>
+              <button type="button" id="recoverEmergencyProject">Recover emergency save</button>
+            </div>
+          </details>
+          <input type="file" id="projectBackupFile" accept=".json,application/json" hidden>
+
           <button id="viewComic" class="iconBtn" title="View comic pages" aria-label="View comic pages" style="width:auto;padding:0 10px;white-space:nowrap">
             <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 5.5C9 3.5 6 3.5 3 4.5v14c3-1 6-1 9 1 3-2 6-2 9-1v-14c-3-1-6-1-9 1Zm0 0v14" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <span>View</span>
@@ -1562,8 +1587,9 @@
     <input id="tbTextColor" class="visuallyHiddenFile" type="color" />
 
     <script src="./comic-spread.js?v=1"></script>
+    <script src="./frame-storage.js?v=1"></script>
     <script>
-		      (() => {
+		      (async () => {
 		        const PAGE_IN = { w: 6.875, h: 10.5 };
 		        const DEFAULT_DPI = 300;
 		        const COLOR_TRANSPARENT = "rgba(255,255,255,0)";
@@ -1761,12 +1787,9 @@
         };
         const uid = () => (crypto?.randomUUID ? crypto.randomUUID() : "id_" + Math.random().toString(16).slice(2));
         const deepClone = (value) => {
-          try {
-            if (globalThis.structuredClone) return structuredClone(value);
-          } catch {
-            // ignore and fall back
-          }
-          return JSON.parse(JSON.stringify(value));
+          if (Array.isArray(value)) return value.map(deepClone);
+          if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, deepClone(child)]));
+          return value;
         };
 
         const toast = (() => {
@@ -1901,7 +1924,7 @@
 	        function pushHistory() {
 	          if (history.locked) return;
 	          const snap = snapshotForHistory();
-	          const sig = JSON.stringify(snap);
+	          const sig = projectStorage.signature(snap);
 	          if (sig === history.lastSig) return;
 
           if (history.index < history.stack.length - 1) history.stack = history.stack.slice(0, history.index + 1);
@@ -1917,32 +1940,66 @@
 	          scheduleSave();
 	        }
 
-	        // ---------- Local storage ----------
-	        const STORAGE_KEY = "gpaComicStateV1";
-	        let saveTimer = null;
+        // ---------- Durable project autosave ----------
+        const STORAGE_KEY = "gpaComicStateV1"; // preserved legacy copy, never erased by migration
+        const EMERGENCY_KEY = "gpaComicStateEmergencyV2";
+        const projectStorage = FrameProjectStorage.create();
+        const saveStatus = document.getElementById("projectSaveStatus");
+        let storageReady = false, saveRevision = 0, savedRevision = 0;
+        let saveInFlight = null, storageNeedsMigration = false, storageFailure = null;
+        let requestedPersistence = false;
 
-		        function snapshotForStorage() {
-		          return {
-		            v: 1,
-		            savedAt: Date.now(),
-		            pages: deepClone(state.pages),
-		            activePage: state.activePage,
-		            activeSide: state.activeSide,
-                enterToCommit: Boolean(state.enterToCommit),
-		            lineWidthIn: state.lineWidthIn,
-                dividerOpacity: state.dividerOpacity,
-		            frameWidthIn: state.frameWidthIn,
-		            dividerColor: state.dividerColor,
-                frameColor: state.frameColor,
-                frameOpacity: state.frameOpacity,
-                shapeFillMode: state.shapeFillMode,
-                fillOpacity: state.fillOpacity,
-		            exportScope: state.exportScope,
-		            tool: state.tool,
-		            zoom: state.zoom,
-	            textHistory: deepClone(state.textHistory),
-	          };
-		        }
+        function updateSaveStatus(kind, label, detail) {
+          saveStatus.dataset.state = kind;
+          saveStatus.textContent = label;
+          saveStatus.title = detail || label;
+          saveStatus.setAttribute("aria-label", detail || label);
+        }
+
+        function requestDurableStorage() {
+          if (requestedPersistence) return;
+          requestedPersistence = true;
+          try {
+            if (navigator.storage?.persist) {
+              Promise.resolve(navigator.storage.persisted?.()).then(yes => {
+                if (!yes) return navigator.storage.persist();
+              }).catch(() => {});
+            }
+          } catch {}
+        }
+
+        function readLocalSnapshot(key) {
+          try {
+            const value = JSON.parse(localStorage.getItem(key) || "null");
+            const snap = value?.snapshot || value;
+            return snap?.v === 1 && Array.isArray(snap.pages) && snap.pages.length ? { snapshot: snap, baseRevision: value?.baseRevision ?? null } : null;
+          } catch { return null; }
+        }
+
+        function snapshotForStorage() {
+          return {
+            v: 1,
+            savedAt: Date.now(),
+            pages: deepClone(state.pages),
+            activePage: state.activePage,
+            activeSide: state.activeSide,
+            enterToCommit: Boolean(state.enterToCommit),
+            lineWidthIn: state.lineWidthIn,
+            dividerOpacity: state.dividerOpacity,
+            frameWidthIn: state.frameWidthIn,
+            dividerColor: state.dividerColor,
+            frameColor: state.frameColor,
+            frameOpacity: state.frameOpacity,
+            shapeFillMode: state.shapeFillMode,
+            shapeSet: state.shapeSet,
+            shapeType: state.shapeType,
+            fillOpacity: state.fillOpacity,
+            exportScope: state.exportScope,
+            tool: state.tool,
+            zoom: state.zoom,
+            textHistory: deepClone(state.textHistory),
+          };
+        }
 
 	        function normalizeLoadedPages(pages) {
 	          const out = Array.isArray(pages) ? pages : [];
@@ -1970,26 +2027,112 @@
 			            return out;
 			          }
 
-	        function saveToStorageNow() {
-	          try {
-	            const snap = snapshotForStorage();
-	            localStorage.setItem(STORAGE_KEY, JSON.stringify(snap));
-	          } catch {
-	            // ignore
-	          }
-	        }
+        function writeEmergency(snapshot) {
+          try {
+            localStorage.setItem(EMERGENCY_KEY, JSON.stringify({ snapshot, baseRevision: projectStorage.head }));
+            return true;
+          } catch { return false; }
+        }
 
-	        function scheduleSave() {
-	          if (history.locked) return;
-	          clearTimeout(saveTimer);
-	          saveTimer = setTimeout(saveToStorageNow, 350);
-	        }
+        function saveToStorageNow() {
+          if (!storageReady) return Promise.resolve();
+          if (saveInFlight) return saveInFlight;
+          if (savedRevision === saveRevision && !storageNeedsMigration) return Promise.resolve();
+          saveInFlight = (async () => {
+            while (savedRevision < saveRevision || storageNeedsMigration) {
+              const revision = saveRevision, snapshot = snapshotForStorage();
+              updateSaveStatus("saving", "Saving…", "Saving your pages and original images. Please wait before closing.");
+              try {
+                await projectStorage.save(snapshot);
+                savedRevision = revision;
+                storageNeedsMigration = false;
+                storageFailure = null;
+                // Only discard a redundant emergency copy after the IDB transaction commits.
+                try {
+                  const emergency = readLocalSnapshot(EMERGENCY_KEY);
+                  if (emergency && Number(emergency.snapshot.savedAt || 0) <= snapshot.savedAt) localStorage.removeItem(EMERGENCY_KEY);
+                } catch {}
+                updateSaveStatus("saved", "Saved", "All pages and photos are saved on this device. Click to save now.");
+              } catch (err) {
+                storageFailure = err;
+                console.warn("Comic project save:", err);
+                if (err?.code !== "conflict" && writeEmergency(snapshot)) {
+                  savedRevision = revision;
+                  storageNeedsMigration = true;
+                  updateSaveStatus("warning", "Saved locally", "Large-file storage unavailable. An emergency copy is saved on this browser. Click to retry durable storage.");
+                } else {
+                  updateSaveStatus("error", "Not saved", err?.code === "conflict" ? "Another tab has newer saved work. Download a backup before reloading." : "Autosave failed. Click to retry or download an editable backup before closing.");
+                  toast("Project not saved — keep this tab open and download a backup.", 4500);
+                }
+                // Never retry endlessly if storage is blocked or the disk is full.
+                break;
+              }
+            }
+          })().finally(() => { saveInFlight = null; });
+          return saveInFlight;
+        }
 
-	        function loadFromStorage() {
-	          try {
-	            const raw = localStorage.getItem(STORAGE_KEY);
-	            if (!raw) return false;
-	            const snap = JSON.parse(raw);
+        function scheduleSave() {
+          if (!storageReady || history.locked) return;
+          saveRevision += 1;
+          updateSaveStatus("saving", "Saving…", "Saving your pages and photos automatically.");
+          // No debounce after artwork imports: begin a durable write immediately.
+          void saveToStorageNow();
+          requestDurableStorage();
+        }
+
+        async function loadFromStorage() {
+          const emergency = readLocalSnapshot(EMERGENCY_KEY), legacy = readLocalSnapshot(STORAGE_KEY);
+          let durable = null, failure = null;
+          try { durable = await projectStorage.load(); }
+          catch (err) { failure = err; console.warn("Comic project load:", err); }
+          // Prefer the newest emergency save only when it came from the same
+          // known durable revision, so an older tab cannot replace newer work.
+          const validEmergency = emergency && (!durable || (emergency.baseRevision === projectStorage.head && Number(emergency.snapshot.savedAt || 0) > Number(durable.snapshot.savedAt || 0)));
+          const candidate = validEmergency ? emergency.snapshot : durable?.snapshot || legacy?.snapshot;
+          if (candidate && applyStorageSnapshot(candidate)) {
+            storageNeedsMigration = Boolean(validEmergency || !durable || durable.recovered);
+            return { loaded: true, recovered: Boolean(durable?.recovered), migrate: storageNeedsMigration, failure, source: validEmergency ? "emergency" : durable ? "durable" : "legacy" };
+          }
+          if (candidate) {
+            failure = Object.assign(new Error("Saved project metadata could not be restored"), { code: "corrupt" });
+            projectStorage.blocked = failure;
+          }
+          return { loaded: false, failure };
+        }
+
+        function downloadProjectBackup() {
+          try {
+            const snapshot = snapshotForStorage();
+            const blob = new Blob([JSON.stringify(snapshot)], { type: "application/json" });
+            ComicSpread.download(blob, "comic-project-backup.json");
+            toast("Editable backup downloaded", 1800);
+          } catch (err) {
+            console.warn(err); toast("Could not create backup", 2500);
+          }
+        }
+
+        async function restoreProjectSnapshot(snapshot, label) {
+          if (!snapshot || snapshot.v !== 1 || !Array.isArray(snapshot.pages) || !snapshot.pages.length) {
+            toast("No valid saved project was found", 2000); return;
+          }
+          if (!window.confirm("Restore " + label + "? This replaces the pages in this open editor. Download a backup first if you need to keep them.")) return;
+          if (saveInFlight) await saveInFlight;
+          if (storageFailure?.code === "corrupt" || projectStorage.blocked?.code === "corrupt") {
+            try { await projectStorage.authorizeRestore(); }
+            catch (err) { console.warn(err); toast("Project storage is unavailable; restore was not applied.", 2500); return; }
+          }
+          if (!applyStorageSnapshot(deepClone(snapshot))) { toast("Could not restore project", 2000); return; }
+          state.selection = null;
+          history.stack = []; history.index = -1; history.lastSig = "";
+          setTool(state.tool); syncReturnToggleUi(); syncShapeFillUi(state.shapeFillMode);
+          syncShapeSetUi(state.shapeSet, { save: false }); updatePageFit(); render();
+          pushHistory();
+          toast("Project restored — saving…", 2000);
+        }
+
+        function applyStorageSnapshot(snap) {
+          try {
 	            if (!snap || snap.v !== 1) return false;
 	            state.pages = normalizeLoadedPages(snap.pages);
 	            const total = state.pages.length;
@@ -2227,6 +2370,7 @@
 	          } finally {
 	            history.locked = false;
 	          }
+            history.lastSig = projectStorage.signature(snapshotForHistory());
 	          scheduleSave();
 	          render();
 	        }
@@ -8259,7 +8403,7 @@
 
         // Keyboard shortcuts
 	        function onKeyDown(ev) {
-                  if (ComicSpread.isOpen()) return;
+                  if (!storageReady || ComicSpread.isOpen()) return;
           // Esc closes palettes/modals
 	          if (ev.key === "Escape") {
 	            if (el.clipboardPalette.classList.contains("show")) {
@@ -8841,6 +8985,57 @@
             .catch(() => toast("Failed to import image", 1500));
         });
 
+        saveStatus.addEventListener("click", () => {
+          if (!storageReady) return;
+          if (storageFailure?.code === "conflict") {
+            toast("Another tab has newer work. Download an editable backup before reloading.", 4000);
+            return;
+          }
+          if (storageNeedsMigration || savedRevision < saveRevision || storageFailure) {
+            if (savedRevision === saveRevision) storageNeedsMigration = true;
+            void saveToStorageNow();
+          } else {
+            scheduleSave();
+          }
+        });
+        const backupMenu = document.querySelector(".projectBackupMenu");
+        const backupInput = document.getElementById("projectBackupFile");
+        document.getElementById("downloadProjectBackup").addEventListener("click", () => {
+          backupMenu.open = false; downloadProjectBackup();
+        });
+        document.getElementById("restoreProjectBackup").addEventListener("click", () => {
+          backupMenu.open = false; backupInput.click();
+        });
+        backupInput.addEventListener("change", async () => {
+          const file = backupInput.files?.[0]; backupInput.value = "";
+          if (!file) return;
+          try { await restoreProjectSnapshot(JSON.parse(await file.text()), "this backup file"); }
+          catch (err) { console.warn(err); toast("Invalid backup file", 2200); }
+        });
+        document.getElementById("recoverPreviousProject").addEventListener("click", async () => {
+          backupMenu.open = false;
+          try { await restoreProjectSnapshot(await projectStorage.readBackup(), "the previous autosave"); }
+          catch (err) { console.warn(err); toast("Previous autosave is not available", 2500); }
+        });
+        document.getElementById("recoverLegacyProject").addEventListener("click", async () => {
+          backupMenu.open = false;
+          await restoreProjectSnapshot(readLocalSnapshot(STORAGE_KEY)?.snapshot, "the old browser save");
+        });
+        document.getElementById("recoverEmergencyProject").addEventListener("click", async () => {
+          backupMenu.open = false;
+          await restoreProjectSnapshot(readLocalSnapshot(EMERGENCY_KEY)?.snapshot, "the emergency browser save");
+        });
+        // Flush pending work when the editor goes into the background. A refresh
+        // while a write is pending warns instead of silently losing artwork.
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState === "hidden") void saveToStorageNow();
+        });
+        window.addEventListener("pagehide", () => { void saveToStorageNow(); });
+        window.addEventListener("beforeunload", event => {
+          if (storageReady && savedRevision < saveRevision) {
+            event.preventDefault(); event.returnValue = "";
+          }
+        });
         document.getElementById("viewComic").addEventListener("click", openFrameSpreadViewer);
         el.exportPng.addEventListener("click", () => {
           if (state.drag || state.interaction) return;
@@ -9216,6 +9411,11 @@
 	        });
 
 	        // ---------- boot ----------
+            const appRoot = document.getElementById("app");
+            appRoot.inert = true;
+            appRoot.setAttribute("aria-busy", "true");
+            updateSaveStatus("saving", "Loading…", "Restoring saved pages and photos.");
+
 	        applyWoodPreset(
 	          (() => {
 	            try {
@@ -9227,7 +9427,8 @@
 	          { save: false }
 	        );
 		        state.lastPointer = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
-		        if (!loadFromStorage()) {
+		        const restored = await loadFromStorage();
+		        if (!restored.loaded) {
 		          state.pages = [newPage()]; // cover only
 		          state.activePage = 0;
 		          state.activeSide = "right";
@@ -9245,6 +9446,23 @@
 		        pushHistory();
 		        updatePageFit();
 		        render();
+            storageReady = true;
+            appRoot.inert = false;
+            appRoot.removeAttribute("aria-busy");
+            storageFailure = restored.failure || null;
+            if (restored.migrate) {
+              if (restored.recovered) toast("Recovered the previous saved project.", 3500);
+              scheduleSave();
+            } else if (restored.loaded) {
+              updateSaveStatus("saved", "Saved", "All pages and photos are saved on this device.");
+            } else if (restored.failure) {
+              storageFailure = restored.failure;
+              updateSaveStatus("error", "Not saved", "Saved project storage could not be loaded. Reload or use a backup; original data was kept.");
+              toast("Project storage could not load. Existing data was not overwritten.", 4500);
+            } else {
+              updateSaveStatus("idle", "Autosave on", "New project. Changes are automatically saved on this device.");
+            }
+
 
             // Re-render once the Google Font is ready so canvas text uses it immediately.
             try {
