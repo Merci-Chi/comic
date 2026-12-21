@@ -1,184 +1,177 @@
-/* Durable, transactional storage for the standalone comic frame editor.
-   Large imported images are stored once in IndexedDB, separately from page metadata. */
+/* The frame project lives exclusively in the password-protected cloud vault.
+   Photo bytes are uploaded to private Storage; only layouts and image references
+   are saved in the database. No local or session storage, IndexedDB, or cache. */
 (() => {
   'use strict';
-  const DB_NAME = 'gpaComicProjectV2';
-  const PROJECTS = 'projects', IMAGES = 'images';
-  const CURRENT = 'current', BACKUP = 'previous';
-  const marker = '$frameImage';
-  const uuid = () => globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2);
-  const error = (message, code) => Object.assign(new Error(message), { code });
-  function openDB() {
-    return new Promise((resolve, reject) => {
-      let request;
-      try { request = indexedDB.open(DB_NAME, 1); }
-      catch (e) { reject(e); return; }
-      request.onupgradeneeded = () => {
-        const db = request.result;
-        if (!db.objectStoreNames.contains(PROJECTS)) db.createObjectStore(PROJECTS);
-        if (!db.objectStoreNames.contains(IMAGES)) db.createObjectStore(IMAGES);
-      };
-      request.onerror = () => reject(request.error || error('Project storage could not open', 'storage'));
-      request.onblocked = () => reject(error('Project storage is blocked by another tab', 'storage'));
-      request.onsuccess = () => resolve(request.result);
-    });
-  }
-  function readRecords(db) {
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(PROJECTS, 'readonly'), store = tx.objectStore(PROJECTS);
-      const current = store.get(CURRENT), backup = store.get(BACKUP);
-      tx.oncomplete = () => resolve({ current: current.result, backup: backup.result });
-      tx.onabort = tx.onerror = () => reject(tx.error || error('Could not read saved project', 'storage'));
-    });
-  }
+  const API = 'https://wfxuxrvygyzonkflpwoq.supabase.co/functions/v1/comic-vault';
+  const PUBLIC_KEY = 'sb_publishable_e2h4t8AvCobzftt36UrDbw_NJGq8qlJ';
+  const TAG = 'comic-frame-asset-v1', CHUNK = 4 * 1024 * 1024;
+  const isImageSource = (value, key) => key === 'src' && typeof value === 'string' && /^(data:|blob:)/i.test(value);
+  const uid = () => globalThis.crypto.randomUUID();
+  const makeError = (message, status = 0) => Object.assign(new Error(message), { status });
   function mapTree(value, visit, key = '') {
     const replacement = visit(value, key);
     if (replacement !== value) return replacement;
-    if (Array.isArray(value)) return value.map(x => mapTree(x, visit));
-    if (value && typeof value === 'object') {
-      const out = {};
-      for (const [name, child] of Object.entries(value)) out[name] = mapTree(child, visit, name);
-      return out;
-    }
+    if (Array.isArray(value)) return value.map(item => mapTree(item, visit));
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([name, child]) => [name, mapTree(child, visit, name)]));
     return value;
   }
-  function collectRefs(snapshot) {
-    const refs = new Set();
-    mapTree(snapshot, value => { if (value && typeof value === 'object' && typeof value[marker] === 'string') refs.add(value[marker]); return value; });
-    return refs;
+  function canonical(value) {
+    if (Array.isArray(value)) return value.map(canonical);
+    if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
+    return value;
   }
-  function getImages(db, refs) {
+  function readDataURL(blob) {
     return new Promise((resolve, reject) => {
-      const values = new Map(), tx = db.transaction(IMAGES, 'readonly'), store = tx.objectStore(IMAGES);
-      for (const id of refs) {
-        const req = store.get(id);
-        req.onsuccess = () => { if (typeof req.result === 'string') values.set(id, req.result); };
-      }
-      tx.oncomplete = () => {
-        if (values.size !== refs.size) reject(error('A saved image is missing', 'corrupt'));
-        else resolve(values);
-      };
-      tx.onerror = tx.onabort = () => reject(tx.error || error('Could not load saved images', 'storage'));
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(makeError('Unable to decode a saved image.'));
+      reader.readAsDataURL(blob);
     });
   }
-  class ProjectStorage {
+  class CloudProject {
     constructor() {
-      this.connection = null;
-      this.head = null;
+      this.token = null;
+      this.revision = null;
       this.initialized = false;
-      this.recovered = false;
-      this.blocked = null;
-      this.ids = new Map();
-      this.saved = new Set();
+      this.plans = new Map();
+      this.loads = new Map();
+      this.active = 0;
+      this.waiting = [];
+      this.conflict = false;
     }
-    async db() {
-      if (!this.connection) {
-        this.connection = openDB().then(db => {
-          db.onversionchange = () => { db.close(); this.connection = null; };
-          return db;
-        }).catch(e => { this.connection = null; throw e; });
-      }
-      return this.connection;
+    async slot(work) {
+      if (this.active >= 3) await new Promise(resolve => this.waiting.push(resolve));
+      this.active++;
+      try { return await work(); }
+      finally { this.active--; this.waiting.shift()?.(); }
     }
-    assetId(src) {
-      let id = this.ids.get(src);
-      if (!id) { id = uuid(); this.ids.set(src, id); }
-      return id;
-    }
-    prepare(snapshot) {
-      const images = new Map();
-      const metadata = mapTree(snapshot, (value, key) => {
-        if (key === 'src' && typeof value === 'string' && /^data:/i.test(value)) {
-          const id = this.assetId(value);
-          if (!this.saved.has(id)) images.set(id, value);
-          return { [marker]: id };
+    async api(action, { method = 'GET', body, path, binary = false, token = this.token, keepalive = false } = {}) {
+      const url = new URL(API); url.searchParams.set('action', action);
+      if (path) url.searchParams.set('path', path);
+      const headers = { apikey: PUBLIC_KEY };
+      if (token) headers['x-comic-access'] = token;
+      if (body !== undefined) headers['Content-Type'] = body instanceof Blob ? 'application/octet-stream' : 'application/json';
+      const control = new AbortController(), timeout = setTimeout(() => control.abort(), 90000);
+      let response;
+      try {
+        response = await fetch(url, { method, headers, body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body), cache: 'no-store', credentials: 'omit', keepalive, signal: control.signal });
+        if (!response.ok) {
+          let message = 'Cloud request failed (' + response.status + ').';
+          try { message = (await response.json()).error || message; } catch {}
+          if (action !== 'unlock' && (response.status === 401 || response.status === 403) && token && token === this.token) this.token = null;
+          throw makeError(message, response.status);
         }
-        return value;
-      });
-      return { metadata, images };
+        return binary ? await response.blob() : await response.json();
+      } finally { clearTimeout(timeout); }
     }
-    // Avoid serializing megabytes of repeated data URLs to compare undo states.
+    async unlock(password) {
+      const auth = await this.api('unlock', { method: 'POST', body: { password }, token: null });
+      if (auth?.role !== 'editor' || typeof auth.token !== 'string') {
+        if (auth?.token) void this.api('lock', { method: 'POST', token: auth.token }).catch(() => {});
+        throw makeError('Use your comic vault editor password.', 403);
+      }
+      const prior = this.token;
+      this.token = auth.token;
+      if (prior && prior !== auth.token) void this.api('lock', { method: 'POST', token: prior }).catch(() => {});
+    }
+    closeSession() {
+      const token = this.token;
+      this.token = null;
+      if (token) void this.api('lock', { method: 'POST', token, keepalive: true }).catch(() => {});
+    }
+    planFor(source) {
+      let plan = this.plans.get(source);
+      if (!plan) { plan = { id: uid(), record: null, uploaded: new Set(), promise: null }; this.plans.set(source, plan); }
+      return plan;
+    }
     signature(snapshot) {
-      return JSON.stringify(mapTree(snapshot, (value, key) =>
-        key === 'src' && typeof value === 'string' && /^data:/i.test(value) ? { [marker]: this.assetId(value) } : value
-      ));
+      return JSON.stringify(mapTree(snapshot, (value, key) => isImageSource(value, key) ? { __imageId: this.planFor(value).id } : value));
     }
-    async hydrate(db, record) {
-      if (!record || record.version !== 2 || record.snapshot?.v !== 1 || !Array.isArray(record.snapshot.pages)) throw error('Saved project record is invalid', 'corrupt');
-      const assets = await getImages(db, collectRefs(record.snapshot));
-      for (const [id, src] of assets) { this.ids.set(src, id); this.saved.add(id); }
-      return mapTree(record.snapshot, value => value && typeof value === 'object' && typeof value[marker] === 'string' ? assets.get(value[marker]) : value);
+    async upload(source) {
+      const plan = this.planFor(source);
+      if (plan.record) return plan.record;
+      if (plan.promise) return plan.promise;
+      plan.promise = (async () => {
+        const response = await fetch(source, { cache: 'no-store' });
+        if (!response.ok) throw makeError('Unable to read imported photo.');
+        const image = await response.blob();
+        if (!image.size) throw makeError('The imported photo is empty.');
+        const count = Math.ceil(image.size / CHUNK), paths = Array.from({ length: count }, (_, index) => 'frame/' + plan.id + '/' + index);
+        // Retry only the image chunks that did not complete successfully.
+        for (let i = 0; i < count; i++) {
+          if (plan.uploaded.has(i)) continue;
+          const part = image.slice(i * CHUNK, (i + 1) * CHUNK, 'application/octet-stream');
+          await this.slot(() => this.api('frame-upload', { method: 'POST', path: paths[i], body: part }));
+          plan.uploaded.add(i);
+        }
+        plan.record = { __frameCloud: TAG, type: image.type || 'application/octet-stream', size: image.size, paths };
+        return plan.record;
+      })();
+      try { return await plan.promise; } finally { plan.promise = null; }
+    }
+    async loadAsset(record) {
+      if (!Array.isArray(record.paths) || !record.paths.length || !Number.isSafeInteger(record.size) || record.size <= 0 ||
+          record.paths.length !== Math.ceil(record.size / CHUNK) || record.paths.some(p => !/^frame\/[a-f0-9-]{36}\/[0-9]{1,6}$/.test(p))) throw makeError('Invalid saved image reference.');
+      const key = record.paths[0];
+      if (this.loads.has(key)) return this.loads.get(key);
+      const promise = (async () => {
+        const chunks = await Promise.all(record.paths.map(path => this.slot(() => this.api('frame-file', { path, binary: true }))));
+        const blob = new Blob(chunks, { type: record.type || 'application/octet-stream' });
+        if (blob.size !== record.size) throw makeError('A saved image is incomplete.');
+        const source = await readDataURL(blob);
+        this.plans.set(source, { id: key.split('/')[1], record, uploaded: new Set(), promise: null });
+        return source;
+      })();
+      this.loads.set(key, promise);
+      try { return await promise; } catch (err) { this.loads.delete(key); throw err; }
+    }
+    async encode(value, key = '') {
+      if (isImageSource(value, key)) return this.upload(value);
+      if (Array.isArray(value)) return Promise.all(value.map(item => this.encode(item)));
+      if (value && typeof value === 'object') return Object.fromEntries(await Promise.all(Object.entries(value).map(async ([name, child]) => [name, await this.encode(child, name)])));
+      return value;
+    }
+    async decode(value) {
+      if (value && value.__frameCloud === TAG) return this.loadAsset(value);
+      if (Array.isArray(value)) return Promise.all(value.map(item => this.decode(item)));
+      if (value && typeof value === 'object') return Object.fromEntries(await Promise.all(Object.entries(value).map(async ([name, child]) => [name, await this.decode(child)])));
+      return value;
     }
     async load() {
-      const db = await this.db(), { current, backup } = await readRecords(db);
-      this.head = current?.revision ?? null;
-      this.recovered = false;
-      if (!current && !backup) { this.initialized = true; return null; }
-      if (current) {
-        try {
-          const snapshot = await this.hydrate(db, current);
-          this.initialized = true;
-          return { snapshot, recovered: false };
-        } catch (e) { if (e.code !== 'corrupt') throw e; }
+      const row = await this.api('frame-state');
+      if (!Number.isSafeInteger(row?.revision) || row.revision < 0) throw makeError('Cloud project response was invalid.');
+      let snapshot = null;
+      if (row.snapshot !== null) {
+        if (row.snapshot?.v !== 1 || !Array.isArray(row.snapshot.pages) || !row.snapshot.pages.length) throw makeError('Cloud project could not be loaded safely.');
+        snapshot = await this.decode(row.snapshot);
       }
-      if (backup) {
-        const snapshot = await this.hydrate(db, backup);
-        this.recovered = true; this.initialized = true;
-        return { snapshot, recovered: true };
-      }
-      // Never silently create a new blank project over unreadable saved data.
-      throw error('Saved project could not be recovered; its original data was kept', 'corrupt');
-    }
-    async authorizeRestore() {
-      // Called only after the editor explicitly confirms replacing an unreadable
-      // project with a known backup. Keep the previous checkpoint intact.
-      const db = await this.db(), { current } = await readRecords(db);
-      this.head = current?.revision ?? null;
-      this.initialized = true;
-      this.recovered = true;
-      this.blocked = null;
-    }
-    async readBackup() {
-      const db = await this.db(), { backup } = await readRecords(db);
-      return backup ? await this.hydrate(db, backup) : null;
+      this.revision = row.revision; this.initialized = true; this.conflict = false;
+      return snapshot;
     }
     async save(snapshot) {
-      if (this.blocked) throw this.blocked;
-      const prepared = this.prepare(snapshot);
-      if (!this.initialized) {
-        const existing = await this.load();
-        if (existing) { this.blocked = error('A saved project already exists. Reload to restore it before editing.', 'conflict'); throw this.blocked; }
+      if (!this.initialized) throw makeError('The cloud project must load before it can be saved.');
+      if (!this.token) throw makeError('Sign in again before saving.', 401);
+      if (this.conflict) throw makeError('Another editor saved newer work. Reload to avoid overwriting it.', 409);
+      const encoded = await this.encode(snapshot), revision = this.revision;
+      try {
+        const saved = await this.api('frame-save', { method: 'PUT', body: { revision, snapshot: encoded } });
+        if (saved?.revision !== revision + 1) throw makeError('Cloud save was not confirmed.');
+        this.revision = saved.revision;
+        return saved;
+      } catch (err) {
+        if (err.status !== 409) throw err;
+        const current = await this.api('frame-state');
+        // If the prior request succeeded but its response was lost, recognize
+        // the exact same snapshot as an already-confirmed cloud save.
+        if (Number.isSafeInteger(current?.revision) && JSON.stringify(canonical(current.snapshot)) === JSON.stringify(canonical(encoded))) {
+          this.revision = current.revision;
+          return { revision: this.revision };
+        }
+        this.conflict = true;
+        throw makeError('Another editor saved newer work. Reload to avoid overwriting it.', 409);
       }
-      const db = await this.db(), revision = uuid(), expected = this.head, recovered = this.recovered;
-      const record = { version: 2, revision, snapshot: prepared.metadata, savedAt: snapshot.savedAt };
-      return new Promise((resolve, reject) => {
-        let tx, problem;
-        try {
-          // The stricter durability mode is supported where available.
-          try { tx = db.transaction([PROJECTS, IMAGES], 'readwrite', { durability: 'strict' }); }
-          catch { tx = db.transaction([PROJECTS, IMAGES], 'readwrite'); }
-          const projects = tx.objectStore(PROJECTS), images = tx.objectStore(IMAGES), request = projects.get(CURRENT);
-          request.onsuccess = () => {
-            try {
-              const previous = request.result;
-              if ((previous?.revision ?? null) !== expected) {
-                problem = error('Another tab has saved a newer project. Your open tab was not overwritten.', 'conflict'); this.blocked = problem;
-                tx.abort(); return;
-              }
-              for (const [id, src] of prepared.images) images.put(src, id);
-              if (previous && !recovered) projects.put(previous, BACKUP);
-              projects.put(record, CURRENT);
-            } catch (e) { problem = e; try { tx.abort(); } catch {} }
-          };
-          tx.oncomplete = () => {
-            this.head = revision; this.recovered = false;
-            for (const id of prepared.images.keys()) this.saved.add(id);
-            resolve({ revision, savedAt: record.savedAt });
-          };
-          tx.onabort = tx.onerror = () => reject(problem || tx.error || error('Project autosave failed', 'storage'));
-        } catch (e) { reject(e); }
-      });
     }
   }
-  window.FrameProjectStorage = { create: () => new ProjectStorage(), DB_NAME, PROJECTS, IMAGES };
+  window.FrameProjectStorage = { create: () => new CloudProject() };
 })();

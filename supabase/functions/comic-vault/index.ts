@@ -104,6 +104,84 @@ async function getState() {
   const { data, error } = await supabase.from(table).select("revision,snapshot").eq("id", true).single();
   if (error) throw error; return data;
 }
+// Frame editor state is editor-only and separate from the Comic Library.
+// Its artwork uses a separate path namespace inside the existing private bucket.
+const frameTable = "comic_frame_project";
+const frameTag = "comic-frame-asset-v1";
+function validFramePath(path: unknown): path is string {
+  return typeof path === "string" && /^frame\/[a-f0-9-]{36}\/[0-9]{1,6}$/.test(path);
+}
+function frameReferenced(value: unknown, result = new Set<string>()): Set<string> {
+  if (!value || typeof value !== "object") return result;
+  if (Array.isArray(value)) { value.forEach(item => frameReferenced(item, result)); return result; }
+  const obj = value as Record<string, unknown>;
+  if (obj.__frameCloud === frameTag) {
+    const paths = obj.paths;
+    const size = obj.size;
+    if (!Array.isArray(paths) || !paths.length || !paths.every(validFramePath) ||
+        typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0 ||
+        paths.length !== Math.ceil(size / maxChunk) ||
+        typeof obj.type !== "string" || obj.type.length > 128) throw new Error("Invalid frame asset");
+    const prefix = paths[0].slice(0, paths[0].lastIndexOf("/"));
+    if (paths.some((path, index) => path !== prefix + "/" + index)) throw new Error("Invalid frame chunk order");
+    paths.forEach(path => result.add(path));
+    return result;
+  }
+  // Source image data must be stored as private file references, not in JSON.
+  if (typeof obj.src === "string" && /^(data:|blob:)/i.test(obj.src)) throw new Error("Frame asset not uploaded");
+  Object.values(obj).forEach(item => frameReferenced(item, result));
+  return result;
+}
+async function frameOperation(req: Request, url: URL, action: string): Promise<Response> {
+  if (action === "frame-state" && req.method === "GET") {
+    const { data, error } = await supabase.from(frameTable).select("revision,snapshot,updated_at").eq("id", true).single();
+    if (error) throw error;
+    return json(data);
+  }
+  if (action === "frame-file" && req.method === "GET") {
+    const path = url.searchParams.get("path");
+    if (!validFramePath(path)) return json({ error: "Invalid frame file." }, 400);
+    const { data, error } = await supabase.storage.from(bucket).download(path);
+    if (error || !data) return json({ error: "Unable to load a saved page image." }, 404);
+    return new Response(data, { headers: { ...cors, "Content-Type": "application/octet-stream" } });
+  }
+  if (action === "frame-upload" && req.method === "POST") {
+    const path = url.searchParams.get("path");
+    if (!validFramePath(path)) return json({ error: "Invalid frame image path." }, 400);
+    if (Number(req.headers.get("content-length") || 0) > maxChunk) return json({ error: "Image chunk too large." }, 413);
+    const bytes = await req.arrayBuffer();
+    if (!bytes.byteLength || bytes.byteLength > maxChunk) return json({ error: "Invalid image chunk." }, 413);
+    const { error } = await supabase.storage.from(bucket).upload(path, bytes, { contentType: "application/octet-stream", upsert: true, cacheControl: "0" });
+    if (error) throw error;
+    return json({ ok: true });
+  }
+  if (action === "frame-save" && req.method === "PUT") {
+    const limit = 10 * 1024 * 1024;
+    if (Number(req.headers.get("content-length") || 0) > limit) return json({ error: "Project layout is too large." }, 413);
+    const body = await req.text();
+    if (utf8.encode(body).length > limit) return json({ error: "Project layout is too large." }, 413);
+    let payload;
+    try { payload = JSON.parse(body); } catch { return json({ error: "Invalid project layout." }, 400); }
+    const { revision, snapshot } = payload ?? {};
+    if (!Number.isSafeInteger(revision) || revision < 0 || !snapshot || snapshot.v !== 1 ||
+        !Array.isArray(snapshot.pages) || !snapshot.pages.length || snapshot.pages.length > 1000 ||
+        snapshot.pages.some((page: unknown) => !page || typeof page !== "object" || !Array.isArray((page as Record<string, unknown>).elements))) {
+      return json({ error: "Invalid frame project." }, 400);
+    }
+    let paths: string[];
+    try { paths = [...frameReferenced(snapshot)]; }
+    catch { return json({ error: "Upload all frame images before saving." }, 400); }
+    // This RPC verifies all referenced image chunks and atomically increments
+    // the revision only if another editor has not saved a newer project.
+    const { data, error } = await supabase.rpc("comic_frame_save", { p_revision: revision, p_snapshot: snapshot, p_paths: paths });
+    if (error?.code === "23514") return json({ error: "One or more images did not upload. Please retry." }, 422);
+    if (error) throw error;
+    if (!data?.length) return json({ error: "Another editor saved a newer project." }, 409);
+    return json({ revision: data[0].revision });
+  }
+  return json({ error: "Unknown frame action." }, 404);
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   const url = new URL(req.url), action = url.searchParams.get("action") || "state";
@@ -136,6 +214,7 @@ Deno.serve(async (req: Request) => {
     }
     // Server-side role enforcement: a viewer cannot write or delete even by calling the API manually.
     if (role !== "editor") return json({ error: "Editor password required." }, 403);
+    if (action.startsWith("frame-")) return await frameOperation(req, url, action);
     if (action === "upload" && req.method === "POST") {
       const path = url.searchParams.get("path");
       if (!validPath(path)) return json({ error: "Invalid file path." }, 400);
